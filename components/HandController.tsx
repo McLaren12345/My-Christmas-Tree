@@ -4,15 +4,15 @@ import { AppState } from '../types';
 
 interface HandControllerProps {
   setAppState: (state: AppState) => void;
-  setRotationOffset: (offset: number) => void;
-  setZoomOffset: (offset: number) => void;
+  rotationOffsetRef: React.MutableRefObject<number>;
+  zoomOffsetRef: React.MutableRefObject<number>;
   triggerFocus: () => void;
 }
 
 const HandController: React.FC<HandControllerProps> = ({ 
   setAppState, 
-  setRotationOffset, 
-  setZoomOffset,
+  rotationOffsetRef, 
+  zoomOffsetRef,
   triggerFocus 
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -20,9 +20,13 @@ const HandController: React.FC<HandControllerProps> = ({
   const [loaded, setLoaded] = useState(false);
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const lastVideoTimeRef = useRef(-1);
-  const pinchCountRef = useRef(0);
-  const lastPinchTimeRef = useRef(0);
+  
+  // Gesture State
+  const lastPinchStartRef = useRef(0);
   const isPinchingRef = useRef(false);
+  
+  // Debug State for feedback
+  const [debugMsg, setDebugMsg] = useState("");
 
   useEffect(() => {
     const init = async () => {
@@ -76,59 +80,93 @@ const HandController: React.FC<HandControllerProps> = ({
 
             if (results.landmarks && results.landmarks.length > 0) {
               for (const landmarks of results.landmarks) {
-                drawingUtils.drawConnectors(landmarks, HandLandmarker.HAND_CONNECTIONS, { color: "#00FF00", lineWidth: 2 });
+                drawingUtils.drawConnectors(landmarks, HandLandmarker.HAND_CONNECTIONS, { color: "#00FF00", lineWidth: 1 });
                 drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1, radius: 2 });
 
-                // Logic
+                const wrist = landmarks[0];
                 const thumbTip = landmarks[4];
+                const indexMCP = landmarks[5];
                 const indexTip = landmarks[8];
                 const middleTip = landmarks[12];
                 const ringTip = landmarks[16];
                 const pinkyTip = landmarks[20];
-                const wrist = landmarks[0];
 
-                // 1. Detect Pinch (Thumb to Index)
-                const pinchDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
-                const isPinching = pinchDist < 0.05;
+                // 1. Pinch Detection (Relative)
+                const handScale = Math.hypot(indexMCP.x - wrist.x, indexMCP.y - wrist.y);
+                const tipDistance = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+                const pinchRatio = tipDistance / (handScale || 1);
 
-                // Double Pinch Logic
+                // Hysteresis
+                let isPinching = isPinchingRef.current;
+                if (isPinching) {
+                    if (pinchRatio > 0.5) isPinching = false;
+                } else {
+                    if (pinchRatio < 0.25) isPinching = true;
+                }
+
+                if (isPinching) {
+                    canvasCtx.beginPath();
+                    canvasCtx.moveTo(thumbTip.x * canvasRef.current.width, thumbTip.y * canvasRef.current.height);
+                    canvasCtx.lineTo(indexTip.x * canvasRef.current.width, indexTip.y * canvasRef.current.height);
+                    canvasCtx.strokeStyle = "#FFFF00";
+                    canvasCtx.lineWidth = 4;
+                    canvasCtx.stroke();
+                }
+
+                // 2. Double Pinch (Rising Edge)
                 if (isPinching && !isPinchingRef.current) {
                   const now = Date.now();
-                  if (now - lastPinchTimeRef.current < 400) {
+                  const timeSinceLast = now - lastPinchStartRef.current;
+                  
+                  // Allow slightly wider window: 100ms - 800ms
+                  if (timeSinceLast > 100 && timeSinceLast < 800) {
                     triggerFocus();
-                    pinchCountRef.current = 0;
+                    setDebugMsg("DOUBLE PINCH!");
+                    setTimeout(() => setDebugMsg(""), 1000);
+                    lastPinchStartRef.current = 0; 
                   } else {
-                    pinchCountRef.current = 1;
+                    lastPinchStartRef.current = now;
                   }
-                  lastPinchTimeRef.current = now;
                 }
                 isPinchingRef.current = isPinching;
 
-                // 2. Detect Fist vs Spread
+                // 3. Fist vs Spread
                 const tips = [indexTip, middleTip, ringTip, pinkyTip];
-                let avgDist = 0;
+                let avgDistFromWrist = 0;
                 tips.forEach(tip => {
-                  avgDist += Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+                  avgDistFromWrist += Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
                 });
-                avgDist /= 4;
+                avgDistFromWrist /= 4;
+                const spreadRatio = avgDistFromWrist / handScale;
 
-                if (avgDist < 0.25) {
-                  setAppState(AppState.FORMED); // Fist -> Form Tree
-                } else if (avgDist > 0.45) {
-                   setAppState(AppState.CHAOS); // Spread -> Chaos
+                if (spreadRatio < 0.9) { 
+                  setAppState(AppState.FORMED); 
+                } else if (spreadRatio > 1.8) {
+                   setAppState(AppState.CHAOS);
                 }
 
-                // 3. Navigation
-                const centerX = 0.5;
-                const centerY = 0.5;
-                
+                // 4. Navigation (Direct Ref update)
                 if (isPinching) {
+                   const centerX = 0.5;
+                   const centerY = 0.5;
                    const dx = (thumbTip.x - centerX) * 5; 
                    const dy = (thumbTip.y - centerY) * 5;
-                   setRotationOffset(dx);
-                   setZoomOffset(dy);
+                   // Update Refs directly - No Re-render!
+                   rotationOffsetRef.current = dx;
+                   zoomOffsetRef.current = dy;
+                } else {
+                    // Decay or reset? Let's just hold current or zero?
+                    // Usually we want it to stop rotating if hand released?
+                    // Let's damp it to zero gradually in the main loop, or set to 0 here?
+                    // Setting to 0 here is immediate stop.
+                    rotationOffsetRef.current = 0;
+                    zoomOffsetRef.current = 0;
                 }
               }
+            } else {
+                // No hands found
+                rotationOffsetRef.current = 0;
+                zoomOffsetRef.current = 0;
             }
           }
         }
@@ -141,7 +179,7 @@ const HandController: React.FC<HandControllerProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId);
     };
-  }, [loaded, setAppState, setRotationOffset, setZoomOffset, triggerFocus]);
+  }, [loaded, setAppState, triggerFocus, rotationOffsetRef, zoomOffsetRef]);
 
   return (
     <div className="fixed bottom-[55px] left-4 z-50 pointer-events-none opacity-80 hand-tracker-container">
@@ -158,6 +196,11 @@ const HandController: React.FC<HandControllerProps> = ({
           height={120}
           className="absolute top-0 left-0 w-full h-full transform scale-x-[-1]"
         />
+        {debugMsg && (
+            <div className="absolute inset-0 flex items-center justify-center">
+                <span className="text-yellow-400 font-bold bg-black/50 px-2">{debugMsg}</span>
+            </div>
+        )}
       </div>
       <div className="text-[10px] text-emerald-400 font-mono mt-1 text-center">
         HAND TRACKING ACTIVE

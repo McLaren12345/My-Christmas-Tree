@@ -1,7 +1,8 @@
-import React, { useState, useCallback, useRef, Suspense } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
-import { OrbitControls, PerspectiveCamera, Environment, Stars } from '@react-three/drei';
+import React, { useState, useCallback, useRef, Suspense, useEffect, useMemo } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls, PerspectiveCamera, Environment, Stars, useTexture } from '@react-three/drei';
 import * as THREE from 'three';
+import { easing } from 'maath';
 import LuxuryTree from './components/LuxuryTree';
 import HandController from './components/HandController';
 import Overlay from './components/Overlay';
@@ -9,60 +10,173 @@ import { Effects } from './components/Effects';
 import { AppState, PhotoData } from './types';
 import { COLORS, TREE_HEIGHT, TREE_BASE_RADIUS, CHAOS_RADIUS } from './constants';
 
+// --- Reliable Photo Component ---
+const FocusedPhoto = ({ url }: { url: string }) => {
+  // useTexture will suspend the component until the image is fully loaded
+  const texture = useTexture(url);
+  
+  // Calculate Aspect Ratio
+  // We keep height fixed at 5 units, and adjust width accordingly
+  const FIXED_HEIGHT = 5;
+  const aspect = texture.image.width / texture.image.height;
+  const width = FIXED_HEIGHT * aspect;
+  
+  return (
+    <group>
+        {/* Dynamic Border (Matches Photo Size) */}
+        <mesh renderOrder={9999} position={[0, 0, 0]}>
+            <planeGeometry args={[width + 0.2, FIXED_HEIGHT + 0.2]} />
+            <meshBasicMaterial 
+                color={COLORS.GOLD} 
+                depthTest={false}
+            />
+        </mesh>
+
+        {/* The Photo */}
+        <mesh renderOrder={10000} position={[0, 0, 0.01]}>
+          <planeGeometry args={[width, FIXED_HEIGHT]} />
+          <meshBasicMaterial 
+            map={texture} 
+            transparent={true}
+            opacity={1}
+            side={THREE.DoubleSide}
+            // IMPORTANT: Lower the brightness to prevent Bloom effect from washing out details.
+            // Since Bloom threshold is 0.6, values > 0.6 glow. 
+            // By multiplying by 0.6, we keep white points just below extreme glow.
+            color={[0.6, 0.6, 0.6]} 
+            toneMapped={false}
+            depthTest={false} 
+          />
+        </mesh>
+    </group>
+  );
+};
+
+// --- Container for Focus Mode ---
+const FocusedOverlay = ({ focusedPhotoId, photos }: { focusedPhotoId: string | null, photos: PhotoData[] }) => {
+  const { camera } = useThree();
+  
+  // Find photo data
+  const targetPhoto = useMemo(() => photos.find(p => p.id === focusedPhotoId), [focusedPhotoId, photos]);
+
+  // Force Camera Lock every frame
+  useFrame(() => {
+    // Hard lock camera to center.
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+  });
+
+  if (!focusedPhotoId || !targetPhoto) return null;
+
+  return (
+    <group position={[0, 0, 0]}>
+         {/* Background Dimmer/Blocker */}
+        <mesh position={[0, 0, -1]} renderOrder={9000}>
+            <planeGeometry args={[100, 100]} />
+            <meshBasicMaterial color="black" transparent opacity={0.8} depthTest={false} />
+        </mesh>
+
+        {/* The Photo & Border (Suspended for aspect ratio calc) */}
+        <Suspense fallback={null}>
+           <FocusedPhoto url={targetPhoto.url} />
+        </Suspense>
+    </group>
+  );
+};
+
+// --- Scene Content Manager ---
 const SceneContent = ({ 
   appState, 
   photos, 
-  rotationOffset, 
-  zoomOffset, 
+  rotationOffsetRef, 
+  zoomOffsetRef, 
   focusedPhotoId,
-  setFocusedPhotoId
+  setFocusedPhotoId,
+  focusTriggerTime
 }: any) => {
   const groupRef = useRef<THREE.Group>(null);
+  const { camera } = useThree();
   
-  useFrame((state, delta) => {
-    if (groupRef.current) {
-        // Slow continuous rotation
-        groupRef.current.rotation.y += delta * 0.05; 
-        // Add hand interaction offset
-        groupRef.current.rotation.y += rotationOffset * delta;
+  // Handle Focus Logic
+  useEffect(() => {
+    if (focusTriggerTime === 0) return;
+
+    // Logic: Toggle Focus
+    if (focusedPhotoId) {
+        setFocusedPhotoId(null);
+    } else if (photos.length > 0 && groupRef.current) {
+        // Find closest
+        let closestId = null;
+        let minDistance = Infinity;
+        
+        groupRef.current.updateMatrixWorld();
+        const cameraWorldPos = camera.position.clone();
+        
+        photos.forEach((p: PhotoData) => {
+            const worldPos = p.position.clone();
+            worldPos.applyMatrix4(groupRef.current!.matrixWorld);
+            const dist = worldPos.distanceTo(cameraWorldPos);
+            if (dist < minDistance) {
+                minDistance = dist;
+                closestId = p.id;
+            }
+        });
+        
+        if (closestId) {
+            setFocusedPhotoId(closestId);
+        }
     }
-    
-    // Zoom control
-    const targetZ = 18 + zoomOffset * 5;
-    state.camera.position.z = THREE.MathUtils.lerp(state.camera.position.z, targetZ, 0.1);
-    state.camera.lookAt(0, 0, 0);
+  }, [focusTriggerTime]); // Remove other deps to ensure it only runs on timestamp change
+
+  useFrame((state, delta) => {
+    // Only animate tree if it exists (not focused)
+    if (groupRef.current && !focusedPhotoId) {
+        groupRef.current.rotation.y += delta * 0.05; 
+        groupRef.current.rotation.y += rotationOffsetRef.current * delta;
+
+        // Standard Zoom
+        const targetZ = 20 + zoomOffsetRef.current * 10;
+        state.camera.position.z = THREE.MathUtils.lerp(state.camera.position.z, targetZ, 0.1);
+    }
   });
 
   return (
-    <group ref={groupRef} position={[0, -2, 0]}>
-       <LuxuryTree 
-         appState={appState} 
-         photos={photos} 
-         focusedPhotoId={focusedPhotoId} 
-         onPhotoClick={(id: string) => setFocusedPhotoId(id === focusedPhotoId ? null : id)}
-       />
-    </group>
+    <>
+        {!focusedPhotoId && (
+            <group ref={groupRef} position={[0, -2, 0]}>
+                <LuxuryTree 
+                    appState={appState} 
+                    photos={photos} 
+                    focusedPhotoId={null} 
+                    onPhotoClick={(id: string) => setFocusedPhotoId(id)}
+                />
+            </group>
+        )}
+
+        {focusedPhotoId && (
+            <FocusedOverlay focusedPhotoId={focusedPhotoId} photos={photos} />
+        )}
+    </>
   );
 };
 
 const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(AppState.FORMED);
   const [photos, setPhotos] = useState<PhotoData[]>([]);
-  const [rotationOffset, setRotationOffset] = useState(0);
-  const [zoomOffset, setZoomOffset] = useState(0);
+  
+  const rotationOffsetRef = useRef(0);
+  const zoomOffsetRef = useRef(0);
+  
   const [focusedPhotoId, setFocusedPhotoId] = useState<string | null>(null);
+  const [focusTriggerTime, setFocusTriggerTime] = useState(0);
+  const lastTriggerProcessed = useRef(0);
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
       const newPhotos: PhotoData[] = Array.from(e.target.files).map((file: File) => {
-         const u = Math.random();
-         const v = Math.random();
-         // Random position on tree surface (approx)
-         const y = (Math.random() * 0.6 + 0.2) * TREE_HEIGHT - TREE_HEIGHT/2 + 2; // Mid section
+         const y = (Math.random() * 0.6 + 0.2) * TREE_HEIGHT - TREE_HEIGHT/2 + 2; 
          const r = (TREE_BASE_RADIUS * (1 - (y + TREE_HEIGHT/2 -2)/TREE_HEIGHT)) * 0.9;
          const angle = Math.random() * Math.PI * 2;
-         
-         // Chaos pos
          const cr = CHAOS_RADIUS * Math.cbrt(Math.random());
          const cTheta = Math.random() * Math.PI * 2;
          const cPhi = Math.acos(2*Math.random()-1);
@@ -82,21 +196,22 @@ const App: React.FC = () => {
     }
   };
 
+  // Cooldown logic to prevent loop/flashing
   const triggerFocus = useCallback(() => {
-     // Find closest photo to camera or just cycle? 
-     // For simplicity, focus the first one or toggle off
-     if (photos.length > 0) {
-        if (focusedPhotoId) setFocusedPhotoId(null);
-        else setFocusedPhotoId(photos[0].id);
+     const now = Date.now();
+     // 2 second cooldown
+     if (now - lastTriggerProcessed.current > 2000) {
+        lastTriggerProcessed.current = now;
+        setFocusTriggerTime(now);
      }
-  }, [photos, focusedPhotoId]);
+  }, []);
 
   return (
     <div className="w-full h-screen bg-[#000502]">
       <HandController 
         setAppState={setAppState} 
-        setRotationOffset={setRotationOffset}
-        setZoomOffset={setZoomOffset}
+        rotationOffsetRef={rotationOffsetRef}
+        zoomOffsetRef={zoomOffsetRef}
         triggerFocus={triggerFocus}
       />
       
@@ -119,16 +234,18 @@ const App: React.FC = () => {
             <SceneContent 
               appState={appState} 
               photos={photos} 
-              rotationOffset={rotationOffset}
-              zoomOffset={zoomOffset}
+              rotationOffsetRef={rotationOffsetRef}
+              zoomOffsetRef={zoomOffsetRef}
               focusedPhotoId={focusedPhotoId}
               setFocusedPhotoId={setFocusedPhotoId}
+              focusTriggerTime={focusTriggerTime}
             />
             
             <Effects />
         </Suspense>
         
         <OrbitControls 
+          enabled={!focusedPhotoId} 
           enableZoom={false} 
           enablePan={false} 
           minPolarAngle={Math.PI / 2.5} 
