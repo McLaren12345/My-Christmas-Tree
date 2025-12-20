@@ -6,6 +6,7 @@ import { easing } from 'maath';
 import LuxuryTree from './components/LuxuryTree';
 import HandController from './components/HandController';
 import Overlay from './components/Overlay';
+import TutorialOverlay from './components/TutorialOverlay';
 import { Effects } from './components/Effects';
 import { AppState, PhotoData } from './types';
 import { COLORS, TREE_HEIGHT, TREE_BASE_RADIUS, CHAOS_RADIUS } from './constants';
@@ -163,6 +164,7 @@ const SceneContent = ({
 const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>(AppState.FORMED);
   const [photos, setPhotos] = useState<PhotoData[]>([]);
+  const [showTutorial, setShowTutorial] = useState(true);
   
   const rotationOffsetRef = useRef(0);
   const zoomOffsetRef = useRef(0);
@@ -208,6 +210,8 @@ const App: React.FC = () => {
 
   return (
     <div className="w-full h-screen bg-[#000502]">
+      {showTutorial && <TutorialOverlay onClose={() => setShowTutorial(false)} />}
+      
       <HandController 
         setAppState={setAppState} 
         rotationOffsetRef={rotationOffsetRef}
